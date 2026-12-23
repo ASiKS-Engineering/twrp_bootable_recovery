@@ -37,6 +37,7 @@ extern "C" {
 #include "rapidxml.hpp"
 #include "objects.hpp"
 #include "../data.hpp"
+#include "../partitions.hpp"
 #include "../twrp-functions.hpp"
 #include "../adbbu/libtwadbbu.hpp"
 
@@ -364,6 +365,15 @@ void GUIFileSelector::SetPageFocus(int inFocus)
 		DataManager::GetValue(mPathVar, value);
 		if (value.empty())
 			DataManager::SetValue(mPathVar, mPathDefault);
+		else {
+			// The current storage restored from the settings (e.g. USB) is not mounted at
+			// startup, and a USB stick may show up only after startup: mount it so its
+			// files show up at once (this also refreshes the free space shown).
+			std::string storage = DataManager::GetCurrentStoragePath();
+			if (TWFunc::Get_Root_Path(value) == TWFunc::Get_Root_Path(storage) &&
+			    !PartitionManager.Is_Mounted_By_Path(storage))
+				PartitionManager.Mount_Current_Storage(false);
+		}
 		updateFileList = true;
 		mUpdate = 1;
 	}
