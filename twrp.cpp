@@ -431,9 +431,6 @@ int main(int argc, char **argv) {
 	property_set("ro.twrp.boot", "1");
 	property_set("ro.twrp.version", TW_VERSION_STR);
 
-        printf("MARKER A: properties done\n");
-
-
 #ifdef TARGET_OTA_ASSERT_DEVICE
 	property_set("ro.twrp.target.devices", TARGET_OTA_ASSERT_DEVICE);
 #endif
@@ -442,17 +439,12 @@ int main(int argc, char **argv) {
 	printf("Starting TWRP %s-%s on %s (pid %d)\n", TW_VERSION_STR, TW_GIT_REVISION, ctime(&StartupTime), getpid());
 
 	// Load default values to set DataManager constants and handle ifdefs
-        printf("MARKER B: before DataManager\n");
-        DataManager::SetDefaultValues();
-        printf("MARKER C: after DataManager\n");
-
-        printf("Starting the UI...\n");
-        printf("MARKER D: before gui_init\n");
-        if (gui_init() < 0) {
-                printf("Failed to initialize the GUI, exiting.\n");
-                return 1;
-        }
-        printf("MARKER E: after gui_init\n");
+	DataManager::SetDefaultValues();
+	printf("Starting the UI...\n");
+	if (gui_init() < 0) {
+		printf("Failed to initialize the GUI, exiting.\n");
+		return 1;
+	}
 
 	// Load up all the resources
 	gui_loadResources();
