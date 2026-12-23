@@ -752,8 +752,16 @@ std::string gui_lookup(const std::string& resource_name, const std::string& defa
 
 extern "C" int gui_init(void)
 {
-	gr_init();
-	TWFunc::Set_Brightness(DataManager::GetStrValue("tw_brightness"));
+        printf("GUI MARKER 1: before gr_init\n");
+        if (gr_init() < 0) {
+                printf("GUI ERROR: gr_init failed, no usable display backend\n");
+                return -1;
+        }
+        printf("GUI MARKER 2: after gr_init\n");
+
+        printf("GUI MARKER 3: before Set_Brightness\n");
+        TWFunc::Set_Brightness(DataManager::GetStrValue("tw_brightness"));
+        printf("GUI MARKER 4: after Set_Brightness\n");
 
 #ifdef TW_SCREEN_BLANK_ON_BOOT
         printf("TW_SCREEN_BLANK_ON_BOOT := true\n");
@@ -762,21 +770,29 @@ extern "C" int gui_init(void)
 #endif
 
 	// load and show splash screen
-	if (PageManager::LoadPackage("splash", TWRES "splash.xml", "splash")) {
+        printf("GUI MARKER 5: before LoadPackage splash\n");
+        if (PageManager::LoadPackage("splash", TWRES "splash.xml", "splash")) {
 		LOGERR("Failed to load splash screen XML.\n");
 	}
 	else {
-		PageManager::SelectPackage("splash");
-		PageManager::Render();
-		flip();
-		PageManager::ReleasePackage("splash");
+		printf("GUI MARKER 6: splash loaded\n");
+                PageManager::SelectPackage("splash");
+                printf("GUI MARKER 7: splash selected\n");
+                PageManager::Render();
+		printf("GUI MARKER 8: splash rendered\n");
+                flip();
+		printf("GUI MARKER 9: flip done\n");
+                PageManager::ReleasePackage("splash");
+                printf("GUI MARKER 10: splash released\n");
 	}
 
 #ifdef TW_DELAY_TOUCH_INIT_MS
 	usleep(TW_DELAY_TOUCH_INIT_MS);
 #endif
-	ev_init();
-	return 0;
+	printf("GUI MARKER 11: before ev_init\n");
+        ev_init();
+	printf("GUI MARKER 12: after ev_init\n");
+        return 0;
 }
 
 extern "C" int gui_loadResources(void)

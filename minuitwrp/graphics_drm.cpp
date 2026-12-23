@@ -60,19 +60,27 @@ static void drm_disable_crtc(int drm_fd, drmModeCrtc *crtc) {
     }
 }
 
-static void drm_enable_crtc(int drm_fd, drmModeCrtc *crtc,
-                            struct drm_surface *surface) {
+static int drm_enable_crtc(int drm_fd, drmModeCrtc *crtc,
+                           struct drm_surface *surface) {
     int32_t ret;
+
+    if (drm_fd < 0 || !crtc || !surface || !main_monitor_connector)
+        return -1;
+
+    if (!surface->fb_id)
+        return -1;
 
     ret = drmModeSetCrtc(drm_fd, crtc->crtc_id,
                          surface->fb_id,
-                         0, 0,  // x,y
+                         0, 0,
                          &main_monitor_connector->connector_id,
-                         1,  // connector_count
-                         &main_monitor_crtc->mode);
+                         1,
+                         &crtc->mode);
 
     if (ret)
         printf("drmModeSetCrtc failed ret=%d\n", ret);
+
+    return ret;
 }
 
 static void drm_blank(minui_backend* backend __unused, bool blank) {
@@ -160,9 +168,11 @@ static drm_surface *drm_create_surface(int width, int height) {
     base_format = GGL_PIXEL_FORMAT_RGBA_8888;
     printf("setting DRM_FORMAT_XBGR8888 and GGL_PIXEL_FORMAT_RGBA_8888\n");
 #else
-    format = DRM_FORMAT_RGB565;
+    // 32bpp: the pixelflinger surface is always 4 bytes per pixel here, a 16bpp
+    // DRM buffer would be overrun. XRGB8888 is B,G,R,X in memory == BGRA_8888.
+    format = DRM_FORMAT_XRGB8888;
     base_format = GGL_PIXEL_FORMAT_BGRA_8888;
-    printf("setting DRM_FORMAT_RGB565 and GGL_PIXEL_FORMAT_RGB_565\n");
+    printf("setting DRM_FORMAT_XRGB8888 and GGL_PIXEL_FORMAT_BGRA_8888\n");
 #endif
 
     memset(&create_dumb, 0, sizeof(create_dumb));
@@ -230,9 +240,9 @@ static drmModeCrtc *find_crtc_for_connector(int fd,
     drmModeEncoder *encoder;
     int32_t crtc;
 
-    /*
-     * Find the encoder. If we already have one, just use it.
-     */
+    if (fd < 0 || !resources || !connector)
+        return NULL;
+
     if (connector->encoder_id)
         encoder = drmModeGetEncoder(fd, connector->encoder_id);
     else
@@ -244,47 +254,30 @@ static drmModeCrtc *find_crtc_for_connector(int fd,
         return drmModeGetCrtc(fd, crtc);
     }
 
-    /*
-     * Didn't find anything, try to find a crtc and encoder combo.
-     */
+    if (encoder)
+        drmModeFreeEncoder(encoder);
+
     crtc = -1;
+
     for (i = 0; i < connector->count_encoders; i++) {
         encoder = drmModeGetEncoder(fd, connector->encoders[i]);
+        if (!encoder)
+            continue;
 
-        if (encoder) {
-            for (j = 0; j < resources->count_crtcs; j++) {
-                if (!(encoder->possible_crtcs & (1 << j)))
-                    continue;
-                crtc = resources->crtcs[j];
-                break;
-            }
-            if (crtc >= 0) {
-                drmModeFreeEncoder(encoder);
-                return drmModeGetCrtc(fd, crtc);
-            }
+        for (j = 0; j < resources->count_crtcs; j++) {
+            if (!(encoder->possible_crtcs & (1 << j)))
+                continue;
+
+            crtc = resources->crtcs[j];
+            break;
         }
+
+        drmModeFreeEncoder(encoder);
+
+        if (crtc >= 0)
+            return drmModeGetCrtc(fd, crtc);
     }
 
-    return NULL;
-}
-
-static drmModeConnector *find_used_connector_by_type(int fd,
-                                 drmModeRes *resources,
-                                 unsigned type) {
-    int i;
-    for (i = 0; i < resources->count_connectors; i++) {
-        drmModeConnector *connector;
-
-        connector = drmModeGetConnector(fd, resources->connectors[i]);
-        if (connector) {
-            if ((connector->connector_type == type) &&
-                    (connector->connection == DRM_MODE_CONNECTED) &&
-                    (connector->count_modes > 0))
-                return connector;
-
-            drmModeFreeConnector(connector);
-        }
-    }
     return NULL;
 }
 
@@ -306,204 +299,251 @@ static drmModeConnector *find_first_connected_connector(int fd,
     return NULL;
 }
 
-static drmModeConnector *find_main_monitor(int fd, drmModeRes *resources,
-        uint32_t *mode_index) {
-    unsigned i = 0;
-    int modes;
-    /* Look for LVDS/eDP/DSI connectors. Those are the main screens. */
-    unsigned kConnectorPriority[] = {
-        DRM_MODE_CONNECTOR_LVDS,
-        DRM_MODE_CONNECTOR_eDP,
-        DRM_MODE_CONNECTOR_DSI,
-    };
+static GRSurface* drm_init(minui_backend* backend __unused) {
+    drmModeRes *res = NULL;
+    uint32_t selected_mode = 0;
+    char *dev_name = NULL;
+    int width = 0;
+    int height = 0;
+    int ret;
+    uint64_t cap = 0;
 
-    drmModeConnector *main_monitor_connector = NULL;
-    do {
-        main_monitor_connector = find_used_connector_by_type(fd,
-                                         resources,
-                                         kConnectorPriority[i]);
-        i++;
-    } while (!main_monitor_connector && i < ARRAY_SIZE(kConnectorPriority));
+    drm_fd = -1;
+    main_monitor_connector = NULL;
+    main_monitor_crtc = NULL;
+    drm_surfaces[0] = NULL;
+    drm_surfaces[1] = NULL;
+    draw_buf = NULL;
+    current_buffer = 0;
 
-    /* If we didn't find a connector, grab the first one that is connected. */
-    if (!main_monitor_connector)
-        main_monitor_connector =
-                find_first_connected_connector(fd, resources);
+    /*
+     * Raspberry Pi 5: the card index of the VC4 display controller is not
+     * fixed (V3D is a render-only node), so use the first DRM device with
+     * dumb buffer support and a connected connector.
+     */
+    for (int minor = 0; minor < DRM_MAX_MINOR; minor++) {
+        cap = 0;
 
-    /* If we still didn't find a connector, give up and return. */
-    if (!main_monitor_connector)
-        return NULL;
+        ret = asprintf(&dev_name, DRM_DEV_NAME, DRM_DIR_NAME, minor);
+        if (ret < 0) {
+            dev_name = NULL;
+            continue;
+        }
 
-    *mode_index = 0;
-    for (modes = 0; modes < main_monitor_connector->count_modes; modes++) {
-        if (main_monitor_connector->modes[modes].type &
+        drm_fd = open(dev_name, O_RDWR | O_CLOEXEC, 0);
+        if (drm_fd < 0) {
+            free(dev_name);
+            dev_name = NULL;
+            continue;
+        }
+
+        printf("DRM: opened %s\n", dev_name);
+        free(dev_name);
+        dev_name = NULL;
+
+        ret = drmGetCap(drm_fd, DRM_CAP_DUMB_BUFFER, &cap);
+        if (ret == 0 && cap != 0) {
+            res = drmModeGetResources(drm_fd);
+            if (res && res->count_crtcs > 0 && res->count_connectors > 0) {
+                printf("DRM: resources connectors=%d crtcs=%d encoders=%d\n",
+                       res->count_connectors,
+                       res->count_crtcs,
+                       res->count_encoders);
+
+                main_monitor_connector =
+                        find_first_connected_connector(drm_fd, res);
+                if (main_monitor_connector)
+                    break;
+            }
+        }
+
+        if (res) {
+            drmModeFreeResources(res);
+            res = NULL;
+        }
+        close(drm_fd);
+        drm_fd = -1;
+    }
+
+    if (drm_fd < 0 || !res || !main_monitor_connector) {
+        printf("DRM: no usable display device found\n");
+        goto fail;
+    }
+
+    if (main_monitor_connector->count_modes <= 0)
+        goto fail;
+
+    for (int i = 0; i < main_monitor_connector->count_modes; ++i) {
+        if (main_monitor_connector->modes[i].type &
                 DRM_MODE_TYPE_PREFERRED) {
-            *mode_index = modes;
+            selected_mode = i;
             break;
         }
     }
 
-    return main_monitor_connector;
-}
+    main_monitor_crtc =
+            find_crtc_for_connector(drm_fd, res,
+                                    main_monitor_connector);
 
-static void disable_non_main_crtcs(int fd,
-                    drmModeRes *resources,
-                    drmModeCrtc* main_crtc) {
-    int i;
-    drmModeCrtc* crtc;
+    if (!main_monitor_crtc)
+        goto fail;
 
-    for (i = 0; i < resources->count_connectors; i++) {
-        drmModeConnector *connector;
-
-        connector = drmModeGetConnector(fd, resources->connectors[i]);
-        crtc = find_crtc_for_connector(fd, resources, connector);
-        if (crtc->crtc_id != main_crtc->crtc_id)
-            drm_disable_crtc(fd, crtc);
-        drmModeFreeCrtc(crtc);
-    }
-}
-
-static GRSurface* drm_init(minui_backend* backend __unused) {
-    drmModeRes *res = NULL;
-    uint32_t selected_mode;
-    char *dev_name;
-    int width, height;
-    int ret, i;
-
-    /* Consider DRM devices in order. */
-    for (i = 0; i < DRM_MAX_MINOR; i++) {
-        uint64_t cap = 0;
-
-        ret = asprintf(&dev_name, DRM_DEV_NAME, DRM_DIR_NAME, i);
-        if (ret < 0)
-            continue;
-
-        drm_fd = open(dev_name, O_RDWR, 0);
-        free(dev_name);
-        if (drm_fd < 0)
-            continue;
-
-        /* We need dumb buffers. */
-        ret = drmGetCap(drm_fd, DRM_CAP_DUMB_BUFFER, &cap);
-        if (ret || cap == 0) {
-            close(drm_fd);
-            continue;
-        }
-
-        res = drmModeGetResources(drm_fd);
-        if (!res) {
-            close(drm_fd);
-            continue;
-        }
-
-        /* Use this device if it has at least one connected monitor. */
-        if (res->count_crtcs > 0 && res->count_connectors > 0)
-            if (find_first_connected_connector(drm_fd, res))
-                break;
-
-        drmModeFreeResources(res);
-        close(drm_fd);
-        res = NULL;
-    }
-
-    if (drm_fd < 0 || res == NULL) {
-        perror("cannot find/open a drm device");
-        return NULL;
-    }
-
-    main_monitor_connector = find_main_monitor(drm_fd,
-            res, &selected_mode);
-
-    if (!main_monitor_connector) {
-        printf("main_monitor_connector not found\n");
-        drmModeFreeResources(res);
-        close(drm_fd);
-        return NULL;
-    }
-
-    main_monitor_crtc = find_crtc_for_connector(drm_fd, res,
-                                                main_monitor_connector);
-
-    if (!main_monitor_crtc) {
-        printf("main_monitor_crtc not found\n");
-        drmModeFreeResources(res);
-        close(drm_fd);
-        return NULL;
-    }
-
-    disable_non_main_crtcs(drm_fd,
-                           res, main_monitor_crtc);
-
-    main_monitor_crtc->mode = main_monitor_connector->modes[selected_mode];
+    main_monitor_crtc->mode =
+            main_monitor_connector->modes[selected_mode];
 
     width = main_monitor_crtc->mode.hdisplay;
     height = main_monitor_crtc->mode.vdisplay;
 
+    if (width <= 0 || height <= 0)
+        goto fail;
+
+    printf("DRM: using connector=%u crtc=%u mode=%dx%d\n",
+           main_monitor_connector->connector_id,
+           main_monitor_crtc->crtc_id,
+           width,
+           height);
+
+    /*
+     * Resources are no longer needed after connector/CRTC selection.
+     */
     drmModeFreeResources(res);
+    res = NULL;
 
     drm_surfaces[0] = drm_create_surface(width, height);
-    drm_surfaces[1] = drm_create_surface(width, height);
-    if (!drm_surfaces[0] || !drm_surfaces[1]) {
-        drm_destroy_surface(drm_surfaces[0]);
-        drm_destroy_surface(drm_surfaces[1]);
-        drmModeFreeResources(res);
-        close(drm_fd);
-        return NULL;
-    }
+    if (!drm_surfaces[0])
+        goto fail;
 
-    draw_buf = (GRSurface *)malloc(sizeof(GRSurface));
-    if (!draw_buf) {
-        printf("failed to alloc draw_buf\n");
-        drm_destroy_surface(drm_surfaces[0]);
-        drm_destroy_surface(drm_surfaces[1]);
-        drmModeFreeResources(res);
-        close(drm_fd);
-        return NULL;
-    }
+    drm_surfaces[1] = drm_create_surface(width, height);
+    if (!drm_surfaces[1])
+        goto fail;
+
+    draw_buf = (GRSurface *)calloc(1, sizeof(GRSurface));
+    if (!draw_buf)
+        goto fail;
 
     memcpy(draw_buf, &drm_surfaces[0]->base, sizeof(GRSurface));
-    draw_buf->data = (unsigned char *)calloc(draw_buf->height * draw_buf->row_bytes, 1);
-    if (!draw_buf->data) {
-        printf("failed to alloc draw_buf surface\n");
-        free(draw_buf);
-        drm_destroy_surface(drm_surfaces[0]);
-        drm_destroy_surface(drm_surfaces[1]);
-        drmModeFreeResources(res);
-        close(drm_fd);
-        return NULL;
-    }
+
+    draw_buf->data = (unsigned char *)calloc(
+            draw_buf->height,
+            draw_buf->row_bytes);
+
+    if (!draw_buf->data)
+        goto fail;
 
     current_buffer = 0;
 
-    drm_enable_crtc(drm_fd, main_monitor_crtc, drm_surfaces[1]);
+    ret = drm_enable_crtc(drm_fd,
+                          main_monitor_crtc,
+                          drm_surfaces[1]);
 
+    if (ret < 0)
+        goto fail;
+
+    printf("DRM: VC4 initialization successful\n");
     return draw_buf;
+
+fail:
+    if (res) {
+        drmModeFreeResources(res);
+        res = NULL;
+    }
+
+    if (draw_buf) {
+        free(draw_buf->data);
+        draw_buf->data = NULL;
+        free(draw_buf);
+        draw_buf = NULL;
+    }
+
+    drm_destroy_surface(drm_surfaces[0]);
+    drm_destroy_surface(drm_surfaces[1]);
+    drm_surfaces[0] = NULL;
+    drm_surfaces[1] = NULL;
+
+    if (main_monitor_crtc) {
+        drmModeFreeCrtc(main_monitor_crtc);
+        main_monitor_crtc = NULL;
+    }
+
+    if (main_monitor_connector) {
+        drmModeFreeConnector(main_monitor_connector);
+        main_monitor_connector = NULL;
+    }
+
+    if (drm_fd >= 0) {
+        close(drm_fd);
+        drm_fd = -1;
+    }
+
+    free(dev_name);
+
+    return NULL;
 }
 
 static GRSurface* drm_flip(minui_backend* backend __unused) {
     int ret;
+
+    if (drm_fd < 0 ||
+        !draw_buf ||
+        !main_monitor_crtc ||
+        !drm_surfaces[current_buffer])
+        return draw_buf;
+
     memcpy(drm_surfaces[current_buffer]->base.data,
-            draw_buf->data, draw_buf->height * draw_buf->row_bytes);
+           draw_buf->data,
+           draw_buf->height * draw_buf->row_bytes);
 
+    ret = drmModePageFlip(drm_fd,
+                          main_monitor_crtc->crtc_id,
+                          drm_surfaces[current_buffer]->fb_id,
+                          0,
+                          NULL);
 
-    ret = drmModePageFlip(drm_fd, main_monitor_crtc->crtc_id,
-                          drm_surfaces[current_buffer]->fb_id, 0, NULL);
     if (ret < 0) {
-        printf("drmModePageFlip failed ret=%d\n", ret);
-        return NULL;
+        // Previous flip still pending or not supported: fall back to a modeset
+        ret = drm_enable_crtc(drm_fd, main_monitor_crtc,
+                              drm_surfaces[current_buffer]);
+        if (ret < 0) {
+            printf("DRM FLIP: drmModePageFlip/SetCrtc failed ret=%d\n", ret);
+            return draw_buf;
+        }
     }
+
     current_buffer = 1 - current_buffer;
     return draw_buf;
 }
 
 static void drm_exit(minui_backend* backend __unused) {
-    drm_disable_crtc(drm_fd, main_monitor_crtc);
+    if (drm_fd >= 0 && main_monitor_crtc)
+        drm_disable_crtc(drm_fd, main_monitor_crtc);
+
     drm_destroy_surface(drm_surfaces[0]);
     drm_destroy_surface(drm_surfaces[1]);
-    drmModeFreeCrtc(main_monitor_crtc);
-    drmModeFreeConnector(main_monitor_connector);
-    close(drm_fd);
-    drm_fd = -1;
+
+    drm_surfaces[0] = NULL;
+    drm_surfaces[1] = NULL;
+
+    if (draw_buf) {
+        free(draw_buf->data);
+        draw_buf->data = NULL;
+        free(draw_buf);
+        draw_buf = NULL;
+    }
+
+    if (main_monitor_crtc) {
+        drmModeFreeCrtc(main_monitor_crtc);
+        main_monitor_crtc = NULL;
+    }
+
+    if (main_monitor_connector) {
+        drmModeFreeConnector(main_monitor_connector);
+        main_monitor_connector = NULL;
+    }
+
+    if (drm_fd >= 0) {
+        close(drm_fd);
+        drm_fd = -1;
+    }
 }
 
 static minui_backend drm_backend = {

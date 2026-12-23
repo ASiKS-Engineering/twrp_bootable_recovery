@@ -555,11 +555,17 @@ void GUIAction::operation_end(const int operation_status)
 
 int GUIAction::reboot(std::string arg)
 {
-	sync();
-	DataManager::SetValue("tw_gui_done", 1);
-	DataManager::SetValue("tw_reboot_arg", arg);
+    if (!TWFunc::Path_Exists("/dev/block/by-name") &&
+        !TWFunc::Path_Exists("/dev/block/nvme0n1")) {
+        LOGINFO("Storage-less mode: ignoring reboot action '%s'.\\n", arg.c_str());
+        return 0;
+    }
 
-	return 0;
+    sync();
+    DataManager::SetValue("tw_gui_done", 1);
+    DataManager::SetValue("tw_reboot_arg", arg);
+
+    return 0;
 }
 
 int GUIAction::home(std::string arg __unused)

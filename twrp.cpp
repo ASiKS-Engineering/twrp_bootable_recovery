@@ -101,6 +101,20 @@ static void Decrypt_Page(bool SkipDecryption, bool datamedia) {
 	}
 }
 
+static bool block_storage_present() {
+	return TWFunc::Path_Exists("/dev/block/by-name") ||
+	       TWFunc::Path_Exists("/dev/block/nvme0n1");
+}
+
+// The NVMe device is probed asynchronously, give it some time to show up
+static void wait_for_block_storage() {
+	for (int i = 0; i < 15 && !block_storage_present(); i++) {
+		if (i == 0)
+			LOGINFO("Waiting for block storage (NVMe)...\n");
+		sleep(1);
+	}
+}
+
 static void process_fastbootd_mode() {
 		LOGINFO("starting fastboot\n");
 
@@ -112,6 +126,11 @@ static void process_fastbootd_mode() {
 			fstab_filename = "/etc/recovery.fstab";
 		}
 		printf("=> Processing %s\n", fstab_filename.c_str());
+	if (!block_storage_present()) {
+		LOGINFO("No block storage found; entering storage-less TWRP mode.\n");
+		return;
+	}
+
 		if (!PartitionManager.Process_Fstab(fstab_filename, 1, false)) {
 			LOGERR("Failing out of recovery due to problem with fstab.\n");
 			return;
@@ -154,14 +173,25 @@ static void process_recovery_mode(twrpAdbBuFifo* adb_bu_fifo, bool skip_decrypti
 		printf("twrp.crash_counter=%d\n", crash_counter);
 	}
 
-	printf("=> Linking mtab\n");
+	wait_for_block_storage();
+	if (!block_storage_present()) {
+		LOGINFO("No block storage found; entering storage-less TWRP mode.\n");
+		return;
+	}
 	symlink("/proc/mounts", "/etc/mtab");
 	std::string fstab_filename = "/etc/twrp.fstab";
 	if (!TWFunc::Path_Exists(fstab_filename)) {
 		fstab_filename = "/etc/recovery.fstab";
 	}
 	printf("=> Processing %s\n", fstab_filename.c_str());
-	if (!PartitionManager.Process_Fstab(fstab_filename, 1, true)) {
+
+	// Raspberry Pi 5 TWRP can run entirely from SD without an NVMe device.
+	// If /dev/block/by-name does not exist, skip partition processing and
+	// continue into the TWRP GUI. Partition handling will become available
+	// once an Android-partitioned NVMe device is present.
+	if (!block_storage_present()) {
+		LOGINFO("No block storage found; running without storage.\n");
+	} else if (!PartitionManager.Process_Fstab(fstab_filename, 1, true)) {
 		LOGERR("Failing out of recovery due to problem with fstab.\n");
 		return;
 	}
@@ -401,6 +431,9 @@ int main(int argc, char **argv) {
 	property_set("ro.twrp.boot", "1");
 	property_set("ro.twrp.version", TW_VERSION_STR);
 
+        printf("MARKER A: properties done\n");
+
+
 #ifdef TARGET_OTA_ASSERT_DEVICE
 	property_set("ro.twrp.target.devices", TARGET_OTA_ASSERT_DEVICE);
 #endif
@@ -409,9 +442,17 @@ int main(int argc, char **argv) {
 	printf("Starting TWRP %s-%s on %s (pid %d)\n", TW_VERSION_STR, TW_GIT_REVISION, ctime(&StartupTime), getpid());
 
 	// Load default values to set DataManager constants and handle ifdefs
-	DataManager::SetDefaultValues();
-	printf("Starting the UI...\n");
-	gui_init();
+        printf("MARKER B: before DataManager\n");
+        DataManager::SetDefaultValues();
+        printf("MARKER C: after DataManager\n");
+
+        printf("Starting the UI...\n");
+        printf("MARKER D: before gui_init\n");
+        if (gui_init() < 0) {
+                printf("Failed to initialize the GUI, exiting.\n");
+                return 1;
+        }
+        printf("MARKER E: after gui_init\n");
 
 	// Load up all the resources
 	gui_loadResources();
@@ -436,10 +477,20 @@ int main(int argc, char **argv) {
 
 	TWFunc::checkforapp(); //Checking compatibility for TWRP app
 
-	// Launch the main GUI
-	gui_start();
+	// Launch the main GUI. Keep it running even without NVMe storage.
+	DataManager::SetValue("tw_gui_done", 0);
+	DataManager::SetValue("tw_page_done", 0);
+	gui_startPage("main", 1, 0);
 	delete adb_bu_fifo;
 	TWFunc::Update_Intent_File(startup.Get_Intent());
+
+	if (!block_storage_present()) {
+		LOGINFO("Storage-less mode: keeping TWRP running.\n");
+		for (;;) {
+		        sleep(60);
+		}
+	}
+
 	reboot();
 
 	return 0;

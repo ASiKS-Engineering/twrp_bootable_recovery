@@ -401,10 +401,16 @@ int gr_init(void)
 
 #ifdef HAS_DRM
     if (!gr_backend || !gr_draw) {
-        gr_backend = open_drm();
-        gr_draw = gr_backend->init(gr_backend);
-        if (gr_draw)
-            printf("Using drm graphics.\n");
+        // The DRM node can show up after recovery starts, so retry for a while
+        for (int attempt = 0; attempt < 20; attempt++) {
+            gr_backend = open_drm();
+            gr_draw = gr_backend->init(gr_backend);
+            if (gr_draw) {
+                printf("Using drm graphics.\n");
+                break;
+            }
+            usleep(500000);
+        }
     }
 #else
     printf("Skipping drm graphics -- not present in build tree\n");
